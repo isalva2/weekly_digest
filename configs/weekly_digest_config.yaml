@@ -1,0 +1,10 @@
+feeds:
+  - name: TR Part A
+    url: https://rss.sciencedirect.com/publication/science/09658564
+  - name: TR Part B
+    url: https://rss.sciencedirect.com/publication/science/01912615
+  - name: TR Part C
+    url: https://rss.sciencedirect.com/publication/science/0968090X
+
+paths:
+  output_dir: data
