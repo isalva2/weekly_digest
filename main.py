@@ -2,10 +2,12 @@ import json
 import os
 import sqlite3
 import yaml
+from datetime import datetime, timedelta, timezone
 
 from stages.poll_feeds import poll_feeds
 from stages.fetch_abstracts import fetch_abstracts
 
+MAX_AGE_DAYS = 7
 
 def load_config(config_path: str = "configs/weekly_digest_config.yaml") -> dict:
     # Open the YAML config file and parse it into a Python dictionary.
@@ -77,80 +79,105 @@ def save_enriched_articles(enriched_articles, db_path: str) -> None:
     conn.close()
 
 
-def main():
-    # Load the YAML configuration file.
-    config = load_config("configs/weekly_digest_config.yaml")
+def load_processed_pii(path: str) -> set[str]:
+    """
+    Load the PIIs of articles that were successfully enriched and saved.
 
-    # Extract just the feed URLs from the feed definitions.
+    This file stores identifiers only, not full article records.
+    """
+    if not os.path.exists(path):
+        return set()
+
+    with open(path, "r", encoding="utf-8") as file:
+        return set(json.load(file))
+
+
+def save_processed_pii(path: str, processed_pii: set[str]) -> None:
+    """
+    Save successfully processed PIIs after the database update completes.
+    """
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+
+    with open(path, "w", encoding="utf-8") as file:
+        json.dump(sorted(processed_pii), file, indent=2)
+
+
+def main():
+    # Load configuration and identify the configured RSS feeds.
+    config = load_config("configs/weekly_digest_config.yaml")
     feeds = [item["url"] for item in config["feeds"]]
 
-    # Read the output directory path from the config.
+    # Create the output directory if it does not already exist.
     output_dir = config["paths"]["output_dir"]
-
-    # Create the directory if it does not already exist.
     os.makedirs(output_dir, exist_ok=True)
 
-    # Build the full path to the SQLite database file.
-    db_path = os.path.join(output_dir, "articles.db")
+    # Define the permanent recent-article database and a temporary replacement.
+    db_path = os.path.join(output_dir, "recent_articles.db")
+    temp_db_path = os.path.join(output_dir, "recent_articles.db.tmp")
 
-    # Initialize the database schema.
-    init_db(db_path)
+    # Store only successful-processing identifiers outside the article database.
+    processed_pii_path = os.path.join(output_dir, "processed_pii.json")
 
-    # Poll feed items from all configured journals.
-    raw_articles = poll_feeds(feeds, mark_seen=False)
+    # Remove an incomplete temporary database from a previous failed run.
+    if os.path.exists(temp_db_path):
+        os.remove(temp_db_path)
 
-    # Enrich each feed article using Elsevier metadata.
-    enriched_articles = fetch_abstracts(raw_articles)
+    # Load identifiers that have already been successfully processed.
+    processed_pii = load_processed_pii(processed_pii_path)
 
-    # Save the enriched articles to the configured database file.
-    save_enriched_articles(enriched_articles, db_path)
+    # Calculate the cutoff once for this run.
+    cutoff = datetime.now(timezone.utc) - timedelta(days=MAX_AGE_DAYS)
 
-    # Print a summary.
-    print(f"Polled {len(raw_articles)} articles")
-    print(f"Saved {len(enriched_articles)} articles to {db_path}")
+    try:
+        # Poll only RSS entries that are recent and not previously processed.
+        raw_articles = poll_feeds(
+            feed_urls=feeds,
+            mark_seen=False,
+            max_age_days=MAX_AGE_DAYS,
+            processed_pii=set(),
+        )
 
+        print(f"Articles returned by poll_feeds: {len(raw_articles)}")
+
+
+        # Fetch abstracts only for articles that passed the filters.
+        enriched_articles = fetch_abstracts(raw_articles)
+
+        print(f"Articles returned by fetch_abstracts: {len(enriched_articles)}")
+
+
+        # Create a new temporary database containing this run's results.
+        init_db(temp_db_path)
+
+        # Save the successfully enriched articles to the temporary database.
+        save_enriched_articles(enriched_articles, temp_db_path)
+
+        # Replace the old seven-day database only after all processing succeeds.
+        os.replace(temp_db_path, db_path)
+
+        # Record only PIIs that were successfully saved.
+        processed_pii.update(article.pii for article in enriched_articles)
+        save_processed_pii(processed_pii_path, processed_pii)
+
+        # Report the result of the successful run.
+        print(f"Saved {len(enriched_articles)} recent articles to {db_path}")
+
+    except Exception:
+        # Delete the incomplete temporary database.
+        if os.path.exists(temp_db_path):
+            os.remove(temp_db_path)
+
+        # Preserve the previous recent database and re-raise the failure.
+        raise
 
 if __name__ == "__main__":
+    import logging
+
+    # Display INFO-level messages from poll_feeds.
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s - %(levelname)s - %(name)s - %(message)s",
+    )
+
+    # Execute the main workflow.
     main()
-
-
-# def get_all_articles(db_path: str = "articles.db"):
-#     # Connect to the database.
-#     conn = sqlite3.connect(db_path)
-#     cur = conn.cursor()
-
-#     # Select all rows from the enriched_articles table.
-#     cur.execute("""
-#         SELECT
-#             pii,
-#             title,
-#             authors,
-#             journal,
-#             published,
-#             article_url,
-#             abstract,
-#             doi,
-#             keywords,
-#             open_access
-#         FROM enriched_articles
-#     """)
-
-#     # Fetch all rows and close the connection.
-#     rows = cur.fetchall()
-#     conn.close()
-#     return rows
-
-# def parse_article_row(row):
-#     # Convert a raw SQLite row into a Python dictionary with lists restored.
-#     return {
-#         "pii": row[0],
-#         "title": row[1],
-#         "authors": json.loads(row[2]),
-#         "journal": row[3],
-#         "published": row[4],
-#         "article_url": row[5],
-#         "abstract": row[6],
-#         "doi": row[7],
-#         "keywords": json.loads(row[8]),
-#         "open_access": bool(row[9]),
-#     }
